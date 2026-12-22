@@ -794,15 +794,31 @@ SAVE_COOKIES = """async page => {
 }"""
 
 
+def _cookies_written(folder: str | None) -> int | None:
+    """When Chrome last finished writing its cookies on Windows, or None while it is writing."""
+    place = Path(folder or "", "Default", "Network")
+    try:
+        return None if (place / "Cookies-journal").stat().st_size else (place / "Cookies").stat().st_mtime_ns
+    except OSError:
+        return None
+
+
 def _save_sign_in(session: str, env: dict[str, str]) -> None:
     """Call it before a browser with a folder of its own closes. On Windows, Chrome quits without
     writing its last cookies down, so somebody who has just signed in would have to do it again."""
-    known = _opened_with(session)
-    if not system.WINDOWS or not known or not {"--profile", "--persistent"} & set(known["options"]):
+    options = (_opened_with(session) or {}).get("options") or {}
+    if not system.WINDOWS or not {"--profile", "--persistent"} & set(options):
         return
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        _run_generated_code(SAVE_COOKIES, session, env, name="close", timeout=15)
-    time.sleep(0.5)  # Chrome writes in the background
+    folder = options.get("--profile")
+    before = _cookies_written(folder)
+    try:
+        if _run_generated_code(SAVE_COOKIES, session, env, name="close", timeout=15).returncode:
+            return
+    except subprocess.TimeoutExpired:
+        return
+    end = time.monotonic() + (5 if folder else 1)  # without `--profile` nobody told us where the folder is
+    while _cookies_written(folder) in (None, before) and time.monotonic() < end:
+        time.sleep(0.05)
 
 
 def _mail(session: str) -> notes.Mail:
