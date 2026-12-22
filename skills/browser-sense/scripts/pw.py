@@ -339,6 +339,10 @@ def run_upstream(
     timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     command = [*_cli_base(env), *_with_session(args, session)]
+    if _command(args) == "list" and "--all" not in args:
+        # Upstream also watches a folder with every browser of every program. On Linux it can wait there
+        # forever when one of them closes meanwhile. Only `--all` prints them, so show it an empty folder.
+        env = {**env, "PWTEST_SERVER_REGISTRY": str(_lock_root() / "no-servers")}
     if session is not None:
         env = dict(env)
         env["PW_SESSION_LABEL"] = session
@@ -785,6 +789,42 @@ def _forget_session(session: str) -> None:
         path.unlink(missing_ok=True)
 
 
+# Chrome writes cookies down every 30 seconds, or at once when more than 512 changes wait. These
+# belong to an address that cannot exist, and expire within a minute.
+SAVE_COOKIES = """async page => {
+  const expires = Date.now() / 1000 + 60;
+  await page.context().addCookies(Array.from({ length: 520 }, (_, n) =>
+    ({ name: `n${n}`, value: '1', domain: `d${n % 4}.browser-sense.invalid`, path: '/', expires })));
+}"""
+
+
+def _cookies_written(folder: str | None) -> int | None:
+    """When Chrome last finished writing its cookies, or None while it is writing."""
+    place = Path(folder or "", "Default", "Network" if system.WINDOWS else "")
+    try:
+        return None if (place / "Cookies-journal").stat().st_size else (place / "Cookies").stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def _save_sign_in(session: str, env: dict[str, str]) -> None:
+    """Call it before a browser with a folder of its own closes. Chrome can quit without writing its
+    last cookies down, on Windows often, so somebody who has just signed in would have to do it again."""
+    options = (_opened_with(session) or {}).get("options") or {}
+    if not {"--profile", "--persistent"} & set(options):
+        return
+    folder = options.get("--profile")
+    before = _cookies_written(folder)
+    try:
+        if _run_generated_code(SAVE_COOKIES, session, env, name="close", timeout=15).returncode:
+            return
+    except subprocess.TimeoutExpired:
+        return
+    end = time.monotonic() + (5 if folder else 1)  # without `--profile` nobody told us where the folder is
+    while _cookies_written(folder) in (None, before) and time.monotonic() < end:
+        time.sleep(0.05)
+
+
 def _mail(session: str) -> notes.Mail:
     return notes.Mail(_lock_root(), session)
 
@@ -868,6 +908,8 @@ def managed_open(args: list[str], session: str, env: dict[str, str]) -> int | No
     if folder and not (known and known["options"].get("--profile") == folder):
         _refuse_busy_profile(Path(folder))
     options = [name if value is None else f"{name}={value}" for name, value in wanted.items()]
+    if is_open:
+        _save_sign_in(session, env)
     result = run_visible([*prefix, "open", *urls, *options], session, env)
     if result.returncode == 0:
         _remember_browser(session, False, wanted)
@@ -1678,6 +1720,8 @@ def _main(argv: list[str] | None = None) -> int:
                     if result.returncode == 0:
                         print(f"Screenshot: {path}")
                     return result.returncode
+            if command == "close":
+                _save_sign_in(session, env)
             result = run_visible(args, session, env)
             if command == "close" and result.returncode == 0:
                 _forget_session(session)
