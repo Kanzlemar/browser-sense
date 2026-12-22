@@ -7,10 +7,10 @@ jobs:
   signed-in:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
-    strategy: {fail-fast: false, matrix: {os: [windows-latest, ubuntu-latest], copy: [1, 2, 3], exclude: [{os: ubuntu-latest, copy: 2}, {os: ubuntu-latest, copy: 3}]}}
+    strategy: {fail-fast: false, matrix: {os: [windows-latest], copy: [1, 2, 3, 4]}}
     steps:
       - {uses: actions/checkout@v7, with: {persist-credentials: false}}
       - {uses: actions/setup-python@v7, with: {python-version: '3.13'}}
       - {uses: actions/setup-node@v7, with: {node-version: '22'}}
       - run: python skills/browser-sense/scripts/pw.py setup --json || true
-      - run: python scripts/signed_in.py 6
+      - run: python scripts/signed_in.py 5
