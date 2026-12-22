@@ -15,8 +15,18 @@ return Date.now() - before; }""")
 lock, stats, waits = threading.Lock(), {}, []
 def pw(session, *args):
     began = time.monotonic()
-    r = subprocess.run([sys.executable, PW, "--session=" + session, *args], capture_output=True, text=True, encoding="utf-8", errors="replace", env={**os.environ, "PW_BROWSER_MODE": "standalone"})
-    return r.returncode, r.stdout + r.stderr, round(time.monotonic() - began, 1)
+    env = {**os.environ, "PW_BROWSER_MODE": "standalone"}
+    p = subprocess.Popen([sys.executable, PW, "--session=" + session, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+    try: out = p.communicate(timeout=60)[0]
+    except subprocess.TimeoutExpired:
+        with lock:
+            print("HANG", session, args, flush=True)
+            subprocess.run("ps -eo pid,ppid,etimes,stat,wchan:20,args --forest | grep -vE 'ps -eo|type=(gpu|utility|renderer|zygote)' | tail -40 | cut -c1-260; ss -xp | grep -E 'node|MainThread' | head -20", shell=True)
+            for q in subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split():
+                subprocess.run(f"echo HANG node {q}; ls -l /proc/{q}/fd | cut -c30-200; kill -USR1 {q}; sleep 1; node scripts/where.js", shell=True); subprocess.run(["kill", "-9", q])
+        stats["HANG " + args[0]] = stats.get("HANG " + args[0], 0) + 1
+        out = "HANG " + p.communicate()[0]
+    return p.returncode, out, round(time.monotonic() - began, 1)
 def files(prof):
     out = {}
     for place in ("Default/Network", "Default"):
@@ -26,7 +36,7 @@ def files(prof):
 def worker(n):
     turn = n
     while time.monotonic() < END:
-        turn += 1; how = ("headless plain", "headless flush", "headed plain", "headed flush")[turn % 4]
+        turn += 1; how = ("headless plain", "headless plain")[turn % 2]
         s = f"w{n}-{turn}"; folder = tempfile.mkdtemp(prefix="bs-signed-"); p = os.path.join(folder, "p"); prof = ("--profile", p)
         a = pw(s, "open", *(["--headed"] if "headed" in how else []), *prof, URL)
         b = pw(s, "eval", "() => { document.cookie = 'signedin=yes; max-age=9999'; localStorage.setItem('signedin', 'yes') }")
@@ -44,7 +54,7 @@ def worker(n):
             if bad or len(waits) in (1, 2) or ("flush" in how and "signedin=yes" not in e[1]): print("NOTE", how, bad[:1], note, "|", e[1].strip()[:80], flush=True)
         shutil.rmtree(folder, ignore_errors=True)
 pw("warm", "open", URL); pw("warm", "close")
-ts = [threading.Thread(target=worker, args=(n,)) for n in range(2)]
+ts = [threading.Thread(target=worker, args=(n,)) for n in range(3)]
 [t.start() for t in ts]; [t.join() for t in ts]
 for k, v in sorted(stats.items()): print("RESULT", sys.platform, k, v, flush=True)
 print("RESULT waits", sorted(waits), flush=True)
