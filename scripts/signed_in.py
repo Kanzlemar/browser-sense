@@ -26,7 +26,7 @@ def files(prof):
 def worker(n):
     turn = n
     while time.monotonic() < END:
-        turn += 1; how = ("headless plain", "headless flush", "headed plain", "headed flush")[turn % 4]
+        turn += 1; how = ("headless close", "headed close", "headed replaced")[turn % 3]
         s = f"w{n}-{turn}"; folder = tempfile.mkdtemp(prefix="bs-signed-"); p = os.path.join(folder, "p"); prof = ("--profile", p)
         a = pw(s, "open", *(["--headed"] if "headed" in how else []), *prof, URL)
         b = pw(s, "eval", "() => { document.cookie = 'signedin=yes; max-age=9999'; localStorage.setItem('signedin', 'yes') }")
@@ -35,13 +35,14 @@ def worker(n):
             was = files(p); began = time.monotonic(); f = pw(s, "--raw", "run-code", "--filename=" + str(FLUSH))
             while files(p) == was and time.monotonic() - began < 6: time.sleep(0.05)
             took = round(time.monotonic() - began, 2); waits.append(took); note = f"flush said {f[1].strip()[-80:]} file changed after {took}s {was} -> {files(p)}"
-        c = pw(s, "close")
-        d = pw(s + "b", "open", *prof, URL); e = pw(s + "b", "--raw", "eval", "() => document.cookie + ' store:' + localStorage.getItem('signedin')"); pw(s + "b", "close")
+        if "replaced" in how: c = pw(s, "open", *prof, "--mobile", URL); s2 = s
+        else: c = pw(s, "close"); s2 = s + "b"; waits.append(c[2])
+        d = pw(s2, "open", *prof, URL); e = pw(s2, "--raw", "eval", "() => document.cookie + ' store:' + localStorage.getItem('signedin')"); pw(s2, "close")
         bad = [x[1][-300:] for x in (a, b, f, c, d, e) if x[0]]
         with lock:
             for what, ok in (("cookie", "signedin=yes" in e[1]), ("store", "store:yes" in e[1])):
                 k = f"{how}, {what} " + ("error" if bad else "kept" if ok else "LOST"); stats[k] = stats.get(k, 0) + 1
-            if bad or len(waits) in (1, 2) or ("flush" in how and "signedin=yes" not in e[1]): print("NOTE", how, bad[:1], note, "|", e[1].strip()[:80], flush=True)
+            if bad or "signedin=yes" not in e[1]: print("NOTE", how, bad[:1], note, "|", e[1].strip()[:80], flush=True)
         shutil.rmtree(folder, ignore_errors=True)
 pw("warm", "open", URL); pw("warm", "close")
 ts = [threading.Thread(target=worker, args=(n,)) for n in range(2)]

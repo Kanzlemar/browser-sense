@@ -785,6 +785,26 @@ def _forget_session(session: str) -> None:
         path.unlink(missing_ok=True)
 
 
+# Chrome writes cookies down every 30 seconds, or at once when more than 512 changes wait. These
+# belong to an address that cannot exist, and expire within a minute.
+SAVE_COOKIES = """async page => {
+  const expires = Date.now() / 1000 + 60;
+  await page.context().addCookies(Array.from({ length: 520 }, (_, n) =>
+    ({ name: `n${n}`, value: '1', domain: `d${n % 4}.browser-sense.invalid`, path: '/', expires })));
+}"""
+
+
+def _save_sign_in(session: str, env: dict[str, str]) -> None:
+    """Call it before a browser with a folder of its own closes. On Windows, Chrome quits without
+    writing its last cookies down, so somebody who has just signed in would have to do it again."""
+    known = _opened_with(session)
+    if not system.WINDOWS or not known or not {"--profile", "--persistent"} & set(known["options"]):
+        return
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        _run_generated_code(SAVE_COOKIES, session, env, name="close", timeout=15)
+    time.sleep(0.5)  # Chrome writes in the background
+
+
 def _mail(session: str) -> notes.Mail:
     return notes.Mail(_lock_root(), session)
 
@@ -868,6 +888,8 @@ def managed_open(args: list[str], session: str, env: dict[str, str]) -> int | No
     if folder and not (known and known["options"].get("--profile") == folder):
         _refuse_busy_profile(Path(folder))
     options = [name if value is None else f"{name}={value}" for name, value in wanted.items()]
+    if is_open:
+        _save_sign_in(session, env)
     result = run_visible([*prefix, "open", *urls, *options], session, env)
     if result.returncode == 0:
         _remember_browser(session, False, wanted)
@@ -1678,6 +1700,8 @@ def _main(argv: list[str] | None = None) -> int:
                     if result.returncode == 0:
                         print(f"Screenshot: {path}")
                     return result.returncode
+            if command == "close":
+                _save_sign_in(session, env)
             result = run_visible(args, session, env)
             if command == "close" and result.returncode == 0:
                 _forget_session(session)
