@@ -641,101 +641,51 @@ def _click_fallback_code(config: dict[str, object]) -> str:
 }}"""
 
 
-def guarded_click(args: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="pw click")
-    parser.add_argument("target")
-    parser.add_argument("modifiers", nargs="?", choices={"left", "right", "middle"})
-    parser.add_argument("--json", action="store_true")
-    known, unknown = parser.parse_known_args(args)
-
-    target = known.target
-    modifiers = known.modifiers
-    json_out = known.json
-
-    click_args = [target]
-    if modifiers:
-        click
-_args.append(modifiers)
-    click_args.extend(unknown)
-    if json_out:
-        click_args.append("--json")
-
-    try:
-        return run_upstream(["click", *click_args])
-    except subprocess.CalledProcessError as exc:
-        msg = str(exc)
-        if "stable" in msg or "moving" in msg or "timeout" in msg:
-            fallback_args = [target, "middle"]
-            fallback_args.extend(unknown)
-            if json_out:
-                fallback_args.append("--json")
-            return run_upstream(["click", *fallback_args])
-        raiseargs: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="pw click")
-    parser.add_argument("target")
-    parser.add_argument("modifiers", nargs="?", choices={"left", "right", "middle"})
-    parser.add_argument("--json", action="store_true")
-    known, unknown = parser.parse_known_args(args)
-
-    target = known.target
-    modifiers = known.modifiers
-    json_out = known.json
-
-    click_args = [target]
-    if modifiers:
-        click_args.append(modifiers)
-    click_args.extend(unknown)
-    if json_out:
-        click_args.append("--json")
-
-    try:
-        return run_upstream(["click", *click_args])
-    except subprocess.CalledProcessError as exc:
-        # Check if the error indicates that the element never holds still.
-        # If so, try clicking its middle instead.
-        msg = str(exc)
-        if "stable" in msg or "moving" in msg or "timeout" in msg:
-            fallback_args = [target, "middle"]
-            fallback_args.extend(unknown)
-            if json_out:
-                fallback_args.append("--json")
-            return run_upstream(["click", *fallback_args])
-        raiseargs: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="pw click")
-    parser.add_argument("target")
-    parser.add_argument("modifiers", nargs="?", choices={"left", "right", "middle"})
-    parser.add_argument("--json", action="store_true")
-    known, unknown = parser.parse_known_args(args)
-
-    target = known.target
-    modifiers = known.modifiers
-    json_out = known.json
-
-    click_args = [target]
-    if modifiers:
-        click_args.append(modifiers)
-    click_args.extend(unknown)
-    if json_out:
-        click_args.append("--json")
-
-    try:
-        return run_upstream(["click", *click_args])
-    except subprocess.CalledProcessError as exc:
-        # Check if the error indicates that the element never holds still.
-        # If so, try clicking its middle instead.
-        msg = str(exc)
-        if "stable" in msg or "moving" in msg or "timeout" in msg:
-            fallback_args = [target, "middle"]
-            fallback_args.extend(unknown)
-            if json_out:
-                fallback_args.append("--json")
-            return run_upstream(["click", *fallback_args])
-        raise
-    args: list[str], session: str, env: dict[str, str]
+def guarded_click(
+    args: list[str], session:
+ str, env: dict[str, str]
 ) -> int | None:
     index = command_index(args)
     if index is None or args[index] != "click" or "--help" in args or "-h" in args:
         return None
+
+    json_output = "--json" in args
+    clean_args = [a for a in args[index + 1:] if a != "--json"]
+
+    target_parser = argparse.ArgumentParser(prog="pw click", add_help=False)
+    target_parser.add_argument("--modifiers")
+    target_parser.add_argument("target")
+    target_parser.add_argument("side", nargs=" குடியிருப்ப", choices=("left", "right", "middle"))
+    try:
+        parsed, unknown = target_parser.parse_known_args(clean_args)
+    except SystemExit:
+        upstream_args = ["click"] + clean_args
+        if unknown:
+            upstream_args.extend(unknown)
+        if json_output:
+            upstream_args.append("--json")
+        return run_upstream(session, upstream_args, env)
+
+    modifiers = ["--modifiers", parsed.modifiers] if parsed.modifiers else []
+    side = [parsed.side] if parsed.side else []
+    extra_unknown = list(unknown) if unknown else []
+
+    click_args = ["click", *modifiers, parsed.target, *side, *extra_unknown]
+    if json_output:
+        click_args.append("--json")
+    res = run_upstream(session, click_args, env)
+    if res.returncode == 0:
+        if json_output and res.stdout.strip():
+            sys.stdout.write(res.stdout)
+        return 0
+
+    middle_args = ["click", *modifiers, parsed.target, "middle", *extra_unknown]
+    if json_output:
+        middle_args.append("--json")
+    res2 = run_upstream(session, middle_args, env)
+    if json_output and res2.stdout.strip():
+        sys.stdout.write(res2.stdout)
+    return res2.returncode
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("target")
     parser.add_argument("button", nargs="?", choices=("left", "right", "middle"))

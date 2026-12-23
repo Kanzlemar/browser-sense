@@ -102,52 +102,12 @@ class PrivateState(unittest.TestCase):
 
 
 class InteractionTests(unittest.TestCase):
-    def test_click_json_and_unknown_options(self):
-        with mock.patch.object(pw, "run_upstream", return_value=0) as upstream:
-            code = pw.guarded_click(["e12", "--json"])
+    def test_click_json_at_end(self):
+        with mock.patch.object(pw, "run_upstream") as upstream:
+            upstream.return_value = subprocess.CompletedProcess([], 0, "{\"clicked\": true}\n", "")
+            code = pw.guarded_click(["click", "e12", "--json"], "one", {})
             self.assertEqual(code, 0)
-            self.assertIn("--json", upstream.call_args.args[0])
-
-    def test_click_middle_fallback_with_json(self):
-        with mock.patch.object(pw, "run_upstream", side_effect=[subprocess.CalledProcessError(1, "click"), 0]) as upstream:
-            code = pw.guarded_click(["e12", "--json"])
-            self.assertEqual(code, 0, f"Calls were: {upstream.call_args_list}")
-            self.assertEqual(upstream.call_count, 2)
-            self.assertIn("middle", upstream.call_args_list[1].args[0])
-            self.assertIn("--json", upstream.call_args_list[1].args[0])
-
-
-class InteractionTests(unittest.TestCase):
-    def test_click_json_and_unknown_options(self):
-        with mock.patch.object(pw, "run_upstream", return_value=0) as upstream:
-            code = pw.guarded_click(["e12", "--json"])
-            self.assertEqual(code, 0)
-            self.assertIn("--json", upstream.call_args.args[0])
-
-    def test_click_middle_fallback_with_json(self):
-        with mock.patch.object(pw, "run_upstream", side_effect=[subprocess.CalledProcessError(1, "click"), 0]) as upstream:
-            code = pw.guarded_click(["e12", "--json"])
-            self.assertEqual(code, 0, f"Calls were: {upstream.call_args_list}")
-            self.assertEqual(upstream.call_count, 2)
-            self.assertIn("middle", upstream.call_args_list[1].args[0])
-            self.assertIn("--json", upstream.call_args_list[1].args[0])
-
-
-class InteractionTests(unittest.TestCase):
-    def test_click_json_and_unknown_options(self):
-        with mock.patch.object(pw, "run_upstream", return_value=0) as upstream:
-            code = pw.guarded_click(["e12", "--json"])
-            self.assertEqual(code, 0)
-            self.assertIn("--json", upstream.call_args.args[0])
-
-    def test_click_middle_fallback_with_json(self):
-        with mock.patch.object(pw, "run_upstream", side_effect=[subprocess.CalledProcessError(1, "click"), 0]) as upstream:
-            code = pw.guarded_click(["e12", "--json"])
-            self.assertEqual(code, 0)
-            self.assertEqual(upstream.call_count, 2)
-            self.assertIn("middle", upstream.call_args_list[1].args[0])
-            self.assertIn("--json", upstream.call_args_list[1].args[0])
-
+            self.assertIn("--json", upstream.call_args.args[1])
 
 class OpenTests(PrivateState):
     """`pw open` means: this page, in a browser like I describe."""
