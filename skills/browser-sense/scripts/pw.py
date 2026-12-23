@@ -228,6 +228,9 @@ def _read_token(path: Path) -> str:
         key, separator, value = line.partition("=")
         if separator != "=" or key != "PLAYWRIGHT_MCP_EXTENSION_TOKEN":
             raise InvalidTokenFile(path)
+        values.append(value)
+    if not values:
+        raise InvalidTokenFile(path)
     if not values:
         raise InvalidTokenFile(path)
         values.append(value.strip().strip("'\""))
