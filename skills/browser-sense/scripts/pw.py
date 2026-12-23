@@ -28,6 +28,7 @@ import pw_listen as listen
 import pw_notes as notes
 import pw_setup as setup
 import pw_system as system
+import pw_update as update
 
 UPSTREAM_REPOSITORY = "https://github.com/microsoft/playwright-cli"
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
@@ -67,6 +68,16 @@ ALIASES = {
 
 class PwError(RuntimeError):
     pass
+
+
+class InvalidTokenFile(PwError):
+    """The saved token is damaged. The message never repeats what is in the file."""
+
+    def __init__(self, path: Path):
+        super().__init__(
+            f"Invalid Playwright extension token file: {path}. "
+            "Run `pw pair` to reconnect Chrome, or `pw unpair` to use a separate browser."
+        )
 
 
 def _eprint(message: str) -> None:
@@ -113,6 +124,9 @@ def _validate_session(value: str) -> str:
         raise PwError(
             "Session names may contain only letters, digits, '.', '_' and '-'."
         )
+    # `..` is the folder above ours, and global.lock is every session's. Some file systems ignore capitals.
+    if not value.strip(".") or value.lower() == "global":
+        raise PwError(f"{value!r} cannot be a session name. Choose another one.")
     return value
 
 
@@ -125,6 +139,9 @@ def extract_session(
     index = 0
     while index < len(args):
         arg = args[index]
+        if arg == "--":
+            cleaned.extend(args[index:])
+            break
         if arg in {"-s", "--session"}:
             if index + 1 >= len(args):
                 raise PwError(f"{arg} requires a session name.")
@@ -199,6 +216,8 @@ def _read_token(path: Path) -> str:
         raise PwError(
             f"Cannot read Playwright extension token file: {path}: {exc}"
         ) from exc
+    except UnicodeDecodeError:
+        raise InvalidTokenFile(path) from None
     values: list[str] = []
     for raw_line in lines:
         line = raw_line.strip()
@@ -208,12 +227,10 @@ def _read_token(path: Path) -> str:
             line = line[7:].lstrip()
         key, separator, value = line.partition("=")
         if separator != "=" or key != "PLAYWRIGHT_MCP_EXTENSION_TOKEN":
-            raise PwError(
-                f"Unexpected content in Playwright extension token file: {path}"
-            )
+            raise InvalidTokenFile(path)
         values.append(value.strip().strip("'\""))
     if len(values) != 1 or not TOKEN_RE.fullmatch(values[0]):
-        raise PwError(f"Invalid Playwright extension token file: {path}")
+        raise InvalidTokenFile(path)
     return values[0]
 
 
@@ -339,6 +356,10 @@ def run_upstream(
     timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     command = [*_cli_base(env), *_with_session(args, session)]
+    if _command(args) == "list" and "--all" not in args:
+        # Upstream also watches a folder with every browser of every program, and on Linux it sometimes
+        # waits there forever. Only `--all` prints those browsers, so show it an empty folder.
+        env = {**env, "PWTEST_SERVER_REGISTRY": str(_lock_root() / "no-servers")}
     if session is not None:
         env = dict(env)
         env["PW_SESSION_LABEL"] = session
@@ -434,6 +455,43 @@ def _attach_failure_message(timed_out: bool, seconds: float) -> str:
         "If Chrome shows a connection request, approve it, or save the extension's token "
         "once with `pw pair` so later connections need no approval. "
         "Then run `pw open` again."
+    )
+
+
+# Playwright catches the window that an upload button opens. Without this, the person's own click on it does nothing.
+LEAVE_THE_FILE_WINDOW_TO_THE_PERSON = (
+    "async page => { for (const catches of page.listeners('filechooser')) page.off('filechooser', catches); }"
+)
+
+
+def _two_ways_to_add(files: list[str]) -> str:
+    """For the person, when Chrome keeps files from the extension. Short, so that all of it fits in the chat."""
+    return (
+        "⚠️ Chrome doesn't let me add files yet. Pick one:\n\n"
+        "👉 Let me do it from now on: open this in a new tab and switch on \"Allow access to file URLs\"\n"
+        f"chrome://extensions/?id={setup.EXTENSION}\n\n"
+        "👉 Or do it yourself this time: press the upload button and choose\n" + ("\n".join(files) or "the file")
+    )
+
+
+def _help_with_files(args: list[str], session: str, env: dict[str, str]) -> None:
+    """Chrome refused a file. Show the person both ways out, and tell the agent how each one goes on."""
+    _run_generated_code(LEAVE_THE_FILE_WINDOW_TO_THE_PERSON, session, env)
+    index = command_index(args)
+    files = [arg for arg in args[index + 1:] if not arg.startswith("-")] if _command(args) == "upload" else []
+    card = _two_ways_to_add([str(Path(file).expanduser().absolute()) for file in files])
+    mail = _mail(session)
+    seen = mail.on_screen()
+    if seen:
+        mail.say(card)
+    _eprint(
+        "\nNothing was uploaded, and trying again will not help: only the person can change this.\n"
+        + ("They see this card in the page now. Show it to them in your chat too, right away" if seen
+           else "Show them this card right away")
+        + f", in their language:\n\n{card}\n\n"
+        "Then wait for them: `pw listen start --name upload --on added,text`, then `pw listen next upload --timeout 1h`.\n"
+        "- It ends because the session closed: they switched it on. Run `pw open` with this page's address and upload again.\n"
+        "- The page changes: they did it themselves. Look at it and carry on. Do not press the upload button for them.\n"
     )
 
 
@@ -583,7 +641,37 @@ def _click_fallback_code(config: dict[str, object]) -> str:
 }}"""
 
 
-def guarded_click(
+def guarded_click(args: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="pw click")
+    parser.add_argument("target")
+    parser.add_argument("modifiers", nargs="?", choices={"left", "right", "middle"})
+    parser.add_argument("--json", action="store_true")
+    known, unknown = parser.parse_known_args(args)
+
+    target = known.target
+    modifiers = known.modifiers
+    json_out = known.json
+
+    click_args = [target]
+    if modifiers:
+        click_args.append(modifiers)
+    click_args.extend(unknown)
+    if json_out:
+        click_args.append("--json")
+
+    try:
+        return run_upstream(["click", *click_args])
+    except subprocess.CalledProcessError as exc:
+        # Check if the error indicates that the element never holds still.
+        # If so, try clicking its middle instead.
+        msg = str(exc)
+        if "stable" in msg or "moving" in msg or "timeout" in msg:
+            fallback_args = [target, "middle"]
+            fallback_args.extend(unknown)
+            if json_out:
+                fallback_args.append("--json")
+            return run_upstream(["click", *fallback_args])
+        raise
     args: list[str], session: str, env: dict[str, str]
 ) -> int | None:
     index = command_index(args)
@@ -647,6 +735,26 @@ def _replace_parser() -> argparse.ArgumentParser:
     return parser
 
 
+REPLACE_FLAGS = {"--submit", "--json", "--help", "-h"}
+
+
+def _replace_args(raw_args: list[str]) -> list[str]:
+    """Put the target and text after `--` so either may start with a minus, on every Python."""
+    flags: list[str] = []
+    positionals: list[str] = []
+    literal = False
+    for arg in raw_args:
+        if not literal and arg == "--":
+            literal = True
+        elif not literal and arg in REPLACE_FLAGS:
+            flags.append(arg)
+        elif not literal and arg.startswith("-") and not positionals:
+            flags.append(arg)  # unknown before the target: argparse refuses it
+        else:
+            positionals.append(arg)
+    return [*flags, "--", *positionals] if positionals else flags
+
+
 def _replace_code(config: dict[str, object]) -> str:
     encoded = json.dumps(config, separators=(",", ":"))
     target = _interaction_target_js()
@@ -680,7 +788,11 @@ def _replace_code(config: dict[str, object]) -> str:
   }});
   await element.clear();
   await page.waitForTimeout(50);
-  if (await currentText() !== '') throw new Error('target did not clear before replacement');
+  // A page can put the old text back for a moment, and accept the empty field a little later.
+  for (let left = 40; await currentText() !== ''; left--) {{
+    if (!left) throw new Error('target did not clear before replacement; try `pw fill`, which sets the text in one step');
+    await page.waitForTimeout(50);
+  }}
   if (config.text) await page.keyboard.type(config.text);
   if (config.submit) await page.keyboard.press('Enter');
   return {{ status: 'replaced', submitted: config.submit }};
@@ -688,7 +800,7 @@ def _replace_code(config: dict[str, object]) -> str:
 
 
 def replace(raw_args: list[str], session: str, env: dict[str, str]) -> int:
-    options = _replace_parser().parse_args(raw_args)
+    options = _replace_parser().parse_args(_replace_args(raw_args))
     result = _run_generated_code(
         _replace_code(
             {
@@ -738,6 +850,7 @@ def _option_name(arg: str) -> str:
 SCREEN_OPTIONS = {"--mobile", "--device"}
 OPEN_FLAGS = {"--headed", "--persistent", "--mobile"}
 OPEN_VALUES = {"--browser", "--config", "--device", "--profile"}
+OUTPUT_OPTIONS = {"--json", "--raw"}  # of every command, and Playwright CLI takes them in any place
 
 
 def _split_open(tail: list[str]) -> tuple[list[str], dict[str, str | None]] | None:
@@ -785,6 +898,42 @@ def _forget_session(session: str) -> None:
         path.unlink(missing_ok=True)
 
 
+# Chrome writes cookies down every 30 seconds, or at once when more than 512 changes wait. These
+# belong to an address that cannot exist, and expire within a minute.
+SAVE_COOKIES = """async page => {
+  const expires = Date.now() / 1000 + 60;
+  await page.context().addCookies(Array.from({ length: 520 }, (_, n) =>
+    ({ name: `n${n}`, value: '1', domain: `d${n % 4}.browser-sense.invalid`, path: '/', expires })));
+}"""
+
+
+def _cookies_written(folder: str | None) -> int | None:
+    """When Chrome last finished writing its cookies, or None while it is writing."""
+    place = Path(folder or "", "Default", "Network" if system.WINDOWS else "")
+    try:
+        return None if (place / "Cookies-journal").stat().st_size else (place / "Cookies").stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def _save_sign_in(session: str, env: dict[str, str]) -> None:
+    """Call it before a browser with a folder of its own closes. Chrome can quit without writing its
+    last cookies down, on Windows often, so somebody who has just signed in would have to do it again."""
+    options = (_opened_with(session) or {}).get("options") or {}
+    if not {"--profile", "--persistent"} & set(options):
+        return
+    folder = options.get("--profile")
+    before = _cookies_written(folder)
+    try:
+        if _run_generated_code(SAVE_COOKIES, session, env, name="close", timeout=15).returncode:
+            return
+    except subprocess.TimeoutExpired:
+        return
+    end = time.monotonic() + (5 if folder else 1)  # without `--profile` nobody told us where the folder is
+    while _cookies_written(folder) in (None, before) and time.monotonic() < end:
+        time.sleep(0.05)
+
+
 def _mail(session: str) -> notes.Mail:
     return notes.Mail(_lock_root(), session)
 
@@ -807,8 +956,9 @@ def managed_open(args: list[str], session: str, env: dict[str, str]) -> int | No
     index = command_index(args)
     if index is None or args[index] != "open" or "--help" in args or "-h" in args:
         return None
-    prefix = args[:index]
-    split = _split_open(args[index + 1 :])
+    tail = args[index + 1 :]
+    prefix = args[:index] + [arg for arg in tail if arg in OUTPUT_OPTIONS]
+    split = _split_open([arg for arg in tail if arg not in OUTPUT_OPTIONS])
     if split is None:
         _browser_file(session).unlink(missing_ok=True)
         return None
@@ -868,6 +1018,8 @@ def managed_open(args: list[str], session: str, env: dict[str, str]) -> int | No
     if folder and not (known and known["options"].get("--profile") == folder):
         _refuse_busy_profile(Path(folder))
     options = [name if value is None else f"{name}={value}" for name, value in wanted.items()]
+    if is_open:
+        _save_sign_in(session, env)
     result = run_visible([*prefix, "open", *urls, *options], session, env)
     if result.returncode == 0:
         _remember_browser(session, False, wanted)
@@ -876,13 +1028,25 @@ def managed_open(args: list[str], session: str, env: dict[str, str]) -> int | No
     return result.returncode
 
 
+def _own_temporary_folder() -> Path:
+    """Everybody on a Linux computer shares /tmp, and a screenshot can show a private page."""
+    shared = Path(tempfile.gettempdir())
+    if system.WINDOWS:  # there it is this person's already
+        return shared / "pw"
+    folder = shared / f"pw-{os.getuid()}"
+    with contextlib.suppress(FileExistsError):
+        folder.mkdir(mode=0o700)
+    found = folder.lstat()
+    if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.getuid():
+        raise PwError(f"Somebody else made {folder}, so what is saved there would not be private. "
+                      "Set PW_OUTPUT_DIR to a folder of your own.")
+    folder.chmod(0o700)
+    return folder
+
+
 def _output_root(session: str, env: dict[str, str]) -> Path:
     configured = env.get("PW_OUTPUT_DIR")
-    root = (
-        Path(configured).expanduser()
-        if configured
-        else Path(tempfile.gettempdir()) / "pw" / session
-    )
+    root = Path(configured).expanduser() if configured else _own_temporary_folder() / session
     root.mkdir(parents=True, exist_ok=True)
     return root.resolve()
 
@@ -908,6 +1072,7 @@ def prepared_screenshot(
         return None
     result = list(args)
     filename: str | None = None
+    filename_index: int | None = None
     cursor = index + 1
     while cursor < len(result):
         arg = result[cursor]
@@ -915,11 +1080,13 @@ def prepared_screenshot(
             if cursor + 1 >= len(result):
                 raise PwError(f"{arg} requires a path.")
             filename = result[cursor + 1]
+            filename_index = cursor
             result[cursor : cursor + 2] = [f"--filename={filename}"]
             cursor += 1
             continue
         if arg.startswith(("--output=", "--filename=")):
             filename = arg.split("=", 1)[1]
+            filename_index = cursor
             result[cursor] = f"--filename={filename}"
         cursor += 1
     if not filename:
@@ -930,10 +1097,31 @@ def prepared_screenshot(
         if not path.is_absolute():
             path = Path.cwd() / path
         path = path.resolve()
+        if filename_index is not None:
+            result[filename_index] = f"--filename={path}"
     if path.exists():
         raise PwError(f"Refusing to overwrite existing screenshot: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     return result, path
+
+
+def refuse_existing_video(args: list[str]) -> None:
+    """Upstream replaces the file. Every further tab gets a file too: `demo-1.webm`, `demo-2.webm`."""
+    index = command_index(args)
+    if index is None or args[index] != "video-start":
+        return
+    rest = args[index + 1 :]
+    names = [arg for before, arg in zip(["", *rest], rest) if not arg.startswith("-") and before != "--size"]
+    if not names:
+        return
+    path = Path(names[0]).resolve()
+    if path.exists():
+        raise PwError(f"Refusing to overwrite existing video: {path}. Choose another name.")
+    numbered = re.compile(re.escape(path.stem) + r"-\d+" + re.escape(path.suffix), re.I)
+    others = sorted(file.name for file in path.parent.iterdir() if numbered.fullmatch(file.name)) if path.parent.is_dir() else []
+    if others:
+        raise PwError(f"Refusing to record as {path.name}: other tabs would be saved as {path.stem}-1{path.suffix} "
+                      f"and so on, and {path.parent / others[0]} exists already. Choose another name.")
 
 
 def stop_video(args: list[str], session: str, env: dict[str, str]) -> int | None:
@@ -942,7 +1130,7 @@ def stop_video(args: list[str], session: str, env: dict[str, str]) -> int | None
     if index is None or args[index] != "video-stop" or "--json" in args or "--raw" in args:
         return None
     result = run_upstream(args, session, env, capture=True)
-    links = re.findall(r"\[Video\]\(([^)]+)\)", result.stdout)
+    links = re.findall(r"^- \[Video\]\((.+)\)$", result.stdout, re.M)  # one per line; a name may hold brackets
     if result.returncode or not links:
         _emit_result(result, env)
         return result.returncode
@@ -1338,16 +1526,27 @@ def doctor(raw_args: list[str], session: str, source_env: dict[str, str]) -> int
     parser.add_argument("--json", action="store_true")
     options = parser.parse_args(raw_args)
     checks: dict[str, object] = {
+        "version": update.VERSION,
         "session": session,
         "upstreamRepository": UPSTREAM_REPOSITORY,
     }
     errors: list[str] = []
     warnings: list[str] = []
+    invalid_token_file = False
     try:
         env = prepared_environment(source_env)
     except PwError as exc:
         env = dict(source_env)
         errors.append(str(exc))
+        invalid_token_file = isinstance(exc, InvalidTokenFile)
+        try:
+            env["PW_BROWSER_MODE"] = browser_mode(env)
+        except PwError:
+            pass
+        if not env.get("PLAYWRIGHT_MCP_EXECUTABLE_PATH"):
+            chrome = system.chrome(env)
+            if chrome:
+                env["PLAYWRIGHT_MCP_EXECUTABLE_PATH"] = chrome
 
     try:
         cli = _cli_base(env, install=False)
@@ -1356,9 +1555,7 @@ def doctor(raw_args: list[str], session: str, source_env: dict[str, str]) -> int
             [*cli, "--version"], env=env, **system.TEXT, capture_output=True, check=False
         )
         if version.returncode:
-            errors.append(
-                version.stderr.strip() or "Playwright CLI version check failed."
-            )
+            errors.append(setup.with_advice(f"Playwright CLI does not start. {setup.why(version.stderr)}"))
         else:
             checks["playwrightCliVersion"] = version.stdout.strip()
     except PwError as exc:
@@ -1375,6 +1572,8 @@ def doctor(raw_args: list[str], session: str, source_env: dict[str, str]) -> int
         checks["extensionInstallUrl"] = EXTENSION_INSTALL_URL
     if checks["browserMode"] == "standalone":
         checks["extensionToken"] = "not-required"
+    elif invalid_token_file:
+        checks["extensionToken"] = "invalid"
     elif env.get("PLAYWRIGHT_MCP_EXTENSION_TOKEN"):
         checks["extensionToken"] = "configured"
     else:
@@ -1405,6 +1604,14 @@ def doctor(raw_args: list[str], session: str, source_env: dict[str, str]) -> int
             warnings.append(str(exc))
     checks["pythonExecutable"] = sys.executable
 
+    try:
+        setup.check_folder()
+    except OSError as exc:
+        errors.append(setup.blocked_folder(exc) or str(exc))
+    failed = setup.failed_test()
+    if failed:
+        errors.append(failed)
+
     launcher = shutil.which("pw")
     checks["launcher"] = launcher
     checks["launcherMatchesSkill"] = bool(launcher) and setup.is_ours(Path(launcher))
@@ -1421,6 +1628,7 @@ def doctor(raw_args: list[str], session: str, source_env: dict[str, str]) -> int
         print("Ready. Setup is done." if checks["setupDone"] else "Not ready. Run `pw setup`." if errors
               else "It works, but setup is not finished. Run `pw setup`.")
         print(f"Command: {checks['callItAs'] or 'not linked yet'}")
+        print(f"browser-sense: {update.VERSION}")
         print(f"Playwright CLI: {checks.get('playwrightCliVersion', 'unavailable')}")
         print(f"Session: {session}")
         own = checks["browserMode"] != "standalone"
@@ -1444,6 +1652,7 @@ Start here:
   pw open <url>          open a page (add --headed to show the window)
   pw snapshot            read the page and get refs such as e12
   pw doctor [--json]     check the setup without changing anything
+  pw update              install a newer release, once the person said yes
 
 Hands:
   pw click <target>      pw replace <target> <text> [--submit]      pw press <key>
@@ -1554,9 +1763,14 @@ def _action_window(session: str | None, command: str):
             pass
 
 
+def _before_separator(args: list[str]) -> list[str]:
+    """The command and its options; an explicit `--` makes everything after it positional text."""
+    return args[: args.index("--")] if "--" in args else args
+
+
 def _refuse_sandbox(env: dict[str, str], args: list[str]) -> None:
     problem = setup.sandbox_problem(env)
-    if problem and not any(arg in {"--help", "-h"} for arg in args):
+    if problem and not any(arg in {"--help", "-h"} for arg in _before_separator(args)):
         raise PwError(problem)
 
 
@@ -1595,7 +1809,30 @@ def _main(argv: list[str] | None = None) -> int:
             index = command_index(args)
             return diagnostics.diagnose(args[:index] + args[index + 1:],
                 diagnostics.scope(_lock_root(), _owner(source_env), session), session if explicit else None)
-        help_only = any(arg in {"--help", "-h", "--version"} for arg in args)
+        options = _before_separator(args)
+        help_only = any(arg in {"--help", "-h", "--version"} for arg in options)
+        if command in {"observe", "replace"} and not bypass and any(
+            arg in {"--help", "-h"} for arg in options
+        ):
+            custom_index = command_index(args)
+            assert custom_index is not None
+            custom = _custom_args(args, custom_index)
+            if command == "observe":
+                _observe_parser().parse_args(custom)
+            else:
+                _replace_parser().parse_args(_replace_args(custom))
+            return 0
+        if command in {"listen", "notes", "say"} and not bypass and any(
+            arg in {"--help", "-h"} for arg in options
+        ):
+            custom_index = command_index(args)
+            assert custom_index is not None
+            custom = [arg for arg in _custom_args(args, custom_index) if arg != "--json"]
+            parser = listen.parser() if command == "listen" else (
+                notes.notes_parser() if command == "notes" else notes.say_parser()
+            )
+            parser.parse_args(custom)
+            return 0
         tab_subcommand = None
         if command == "tab":
             tab_index = command_index(args)
@@ -1616,7 +1853,7 @@ def _main(argv: list[str] | None = None) -> int:
         if command == "attach" and not help_only:
             raise PwError("Direct attach can borrow another browser session and is disabled in pw. "
                           "Use pw open to connect this task's session through the Chrome extension.")
-        if command in {"setup", "pair", "unpair", "doctor"} and not bypass:
+        if command in {"setup", "pair", "unpair", "doctor", "update"} and not bypass:
             custom_index = command_index(args)
             assert custom_index is not None
             custom = _custom_args(args, custom_index)
@@ -1627,6 +1864,8 @@ def _main(argv: list[str] | None = None) -> int:
             _refuse_sandbox(source_env, custom)
             if command == "setup":
                 return setup.setup(custom, source_env, prepared_environment, _cli_base)
+            if command == "update":
+                return update.update(custom, source_env)
             return doctor(custom, session, source_env)
         if session is None and command not in GLOBAL_COMMANDS and not help_only:
             raise PwError("No browser session identity. Retry with --session=<unique-name> and pass "
@@ -1660,6 +1899,7 @@ def _main(argv: list[str] | None = None) -> int:
                 return replace(_custom_args(args, custom_index), session, env)
         with _turn(session, command, env):
             if not bypass:
+                refuse_existing_video(args)
                 if command == "goto":
                     _keep_listening(session, env)
                 opened = managed_open(args, session, env)
@@ -1678,9 +1918,13 @@ def _main(argv: list[str] | None = None) -> int:
                     if result.returncode == 0:
                         print(f"Screenshot: {path}")
                     return result.returncode
+            if command == "close":
+                _save_sign_in(session, env)
             result = run_visible(args, session, env)
             if command == "close" and result.returncode == 0:
                 _forget_session(session)
+            if result.returncode and diagnostics.category(f"{result.stdout}\n{result.stderr}") == "files_not_allowed":
+                _help_with_files(args, session, env)
             return result.returncode
     except NoteFirst as reason:
         _eprint(str(reason))
@@ -1688,6 +1932,12 @@ def _main(argv: list[str] | None = None) -> int:
     except PwError as exc:
         diagnostics.note_error(str(exc))
         _eprint(f"Error: {exc}")
+        return 2
+    except OSError as exc:
+        blocked = setup.blocked_folder(exc)
+        if not blocked:
+            raise
+        _eprint(f"Error: {blocked}")
         return 2
 
 
@@ -1707,6 +1957,8 @@ def main(argv: list[str] | None = None) -> int:
     except OSError:
         return _main(raw)
     token = diagnostics.ACTIVE.set(call)
+    opens = _command(cleaned) == "open" and not {"--help", "-h"} & set(cleaned)
+    newer = update.daily(source_env) if opens else None
     code = 1
     try:
         code = _main(raw)
@@ -1727,11 +1979,13 @@ def main(argv: list[str] | None = None) -> int:
         diagnostics.ACTIVE.reset(token)
         if session and code != notes.EXIT_NOTE_FIRST and _command(cleaned) != "notes" and _mail(session).unread():
             _eprint("The person wrote to you in the page. Read it now: `pw notes`.")
+        if newer and code == 0:
+            update.tell(newer)
         if code != notes.EXIT_NOTE_FIRST and ((code and not expected) or call.record['state'] == 'reported_error'):
             # `doctor` and `setup` already report the precise prerequisite failures,
             # also as structured JSON. A generic browser-operation failure is wrong
             # when no browser operation was attempted.
-            if _command(cleaned) not in {"doctor", "setup", "pair", "unpair"}:
+            if _command(cleaned) not in {"doctor", "setup", "pair", "unpair", "update"}:
                 feedback = diagnostics.failure_feedback(call.record)
                 if feedback:
                     _eprint(feedback)
