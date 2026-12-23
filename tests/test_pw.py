@@ -101,41 +101,8 @@ class PrivateState(unittest.TestCase):
         self.addCleanup(patch.stop)
 
 
-class ConfigurationTests(PrivateState):
-    def test_damaged_token_file_gives_pairing_advice(self):
-        token_file = pw.chrome_token_file()
-        token_file.parent.mkdir(parents=True, exist_ok=True)
-        token_file.write_text("PLAYWRIGHT_MCP_EXTENSION_TOKEN=\n", encoding="utf-8")
-        with self.assertRaises(pw.InvalidTokenFile) as ctx:
-            pw._read_token(token_file)
-        self.assertIn("pw pair", str(ctx.exception))
-        self.assertIn("pw unpair", str(ctx.exception))
-
-
-class ConfigurationTests(PrivateState):
-    def test_damaged_token_file_gives_pairing_advice(self):
-        token_file = pw.chrome_token_file()
-        token_file.parent.mkdir(parents=True, exist_ok=True)
-        token_file.write_text("PLAYWRIGHT_MCP_EXTENSION_TOKEN=\n", encoding="utf-8")
-        with self.assertRaises(pw.InvalidTokenFile) as ctx:
-            pw._read_token(token_file)
-        self.assertIn("pw pair", str(ctx.exception))
-        self.assertIn("pw unpair", str(ctx.exception))
-
-
-class ConfigurationTests(PrivateState):
-    def test_damaged_token_file_gives_pairing_advice(self):
-        token_file = pw.chrome_token_file()
-        token_file.parent.mkdir(parents=True, exist_ok=True)
-        token_file.write_text("PLAYWRIGHT_MCP_EXTENSION_TOKEN=\n", encoding="utf-8")
-        with self.assertRaises(pw.InvalidTokenFile) as ctx:
-            pw._read_token(token_file)
-        self.assertIn("pw pair", str(ctx.exception))
-        self.assertIn("pw unpair", str(ctx.exception))
-
-
 class OpenTests(PrivateState):
-    ""`pw open` means: this page, in a browser like I describe."""
+    """`pw open` means: this page, in a browser like I describe."""
 
     def open(self, *args, running=True, mode="standalone", listening=()):
         done = subprocess.CompletedProcess([], 0, "", "")
@@ -598,6 +565,26 @@ class ArgumentTests(PrivateState):
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_damaged_token_file_doctor_instructions(self):
+        with Scratch() as scratch:
+            home = Path(scratch.name).resolve() / "home"
+            home.mkdir()
+            token_dir = home / ".config" / "playwright-extension"
+            token_dir.mkdir(parents=True)
+            token_file = token_dir / "chrome.env"
+            token_file.write_text("PLAYWRIGHT_MCP_EXTENSION_TOKEN=\n", encoding="utf-8")
+            env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
+            with mock.patch.dict(os.environ, env, clear=False), \
+                 mock.patch("pw_system.chrome", return_value="/path/to/chrome"), \
+                 mock.patch("pw_system.check_cli", return_value=None):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = pw.main(["doctor"])
+                self.assertEqual(code, 1)
+                output = out.getvalue()
+                self.assertIn("pw pair", output)
+                self.assertIn("pw unpair", output)
+                self.assertNotIn("Google Chrome is missing", output)
     def test_token_file_is_data_not_shell(self):
         with tempfile.TemporaryDirectory() as directory:
             valid = Path(directory) / "valid.env"
