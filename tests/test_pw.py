@@ -123,6 +123,17 @@ class ConfigurationTests(PrivateState):
         self.assertIn("pw unpair", str(ctx.exception))
 
 
+class ConfigurationTests(PrivateState):
+    def test_damaged_token_file_gives_pairing_advice(self):
+        token_file = pw.chrome_token_file()
+        token_file.parent.mkdir(parents=True, exist_ok=True)
+        token_file.write_text("PLAYWRIGHT_MCP_EXTENSION_TOKEN=\n", encoding="utf-8")
+        with self.assertRaises(pw.InvalidTokenFile) as ctx:
+            pw._read_token(token_file)
+        self.assertIn("pw pair", str(ctx.exception))
+        self.assertIn("pw unpair", str(ctx.exception))
+
+
 class OpenTests(PrivateState):
     ""`pw open` means: this page, in a browser like I describe."""
 

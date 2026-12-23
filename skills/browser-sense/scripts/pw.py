@@ -231,6 +231,9 @@ def _read_token(path: Path) -> str:
         values.append(value)
     if not values:
         raise InvalidTokenFile(path)
+        values.append(value)
+    if not values:
+        raise InvalidTokenFile(path)
     if not values:
         raise InvalidTokenFile(path)
         values.append(value.strip().strip("'\""))
