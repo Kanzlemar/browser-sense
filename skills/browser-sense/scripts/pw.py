@@ -671,6 +671,36 @@ def guarded_click(args: list[str]) -> int:
             if json_out:
                 fallback_args.append("--json")
             return run_upstream(["click", *fallback_args])
+        raiseargs: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="pw click")
+    parser.add_argument("target")
+    parser.add_argument("modifiers", nargs="?", choices={"left", "right", "middle"})
+    parser.add_argument("--json", action="store_true")
+    known, unknown = parser.parse_known_args(args)
+
+    target = known.target
+    modifiers = known.modifiers
+    json_out = known.json
+
+    click_args = [target]
+    if modifiers:
+        click_args.append(modifiers)
+    click_args.extend(unknown)
+    if json_out:
+        click_args.append("--json")
+
+    try:
+        return run_upstream(["click", *click_args])
+    except subprocess.CalledProcessError as exc:
+        # Check if the error indicates that the element never holds still.
+        # If so, try clicking its middle instead.
+        msg = str(exc)
+        if "stable" in msg or "moving" in msg or "timeout" in msg:
+            fallback_args = [target, "middle"]
+            fallback_args.extend(unknown)
+            if json_out:
+                fallback_args.append("--json")
+            return run_upstream(["click", *fallback_args])
         raise
     args: list[str], session: str, env: dict[str, str]
 ) -> int | None:
