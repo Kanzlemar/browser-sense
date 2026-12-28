@@ -9,6 +9,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -91,6 +92,110 @@ class ChatE2E(unittest.TestCase):
 @unittest.skipUnless(E2E, "Opt-in browser E2E (BROWSER_SENSE_E2E=1)")
 class GuideE2E(ChatE2E):
     # -- the person goes first ---------------------------------------------
+
+    def test_ask_accepts_one_choice_across_tabs(self):
+        self.ok("tab-new", self.page_url)
+        waiting = self.live.spawn("ask", "Seat?", "--choice", "Window", "--choice", "Aisle", "--timeout", "40s")
+        choice = "node => className(node) === 'choice' && text(node) === 'Aisle'"
+        try:
+            for tab in (0, 1):
+                self.eventually(lambda: self.person(f"return !!await part({choice})", tab), "missing choice")
+            self.assertEqual(self.live.run("ask", "Again?", "--timeout", "2s").returncode, 1)
+            self.assertEqual(self.live.run("run-code", "async page => 1").returncode, 4)
+            self.ok("eval", "() => window.attack(['Seat?', 'Aisle'])")
+            self.assertTrue(self.person(f"return !!await part({choice})", 1))
+            # Playwright's own mouse produces trusted events too. It must not answer.
+            self.person(f"await page.mouse.click(...await middle({choice}))", 1)
+            self.assertTrue(self.person(f"return !!await part({choice})", 1))
+            self.person(f"await click(...await middle({choice}))", 1)
+            output, error = waiting.communicate(timeout=10)
+            self.assertEqual(waiting.returncode, 0, error)
+            self.assertEqual(json.loads(output), {"status": "answer", "answer": "Aisle"})
+            for tab in (0, 1):
+                self.assertFalse(self.person("return !!await part(node => className(node) === 'choice')", tab))
+            self.assertEqual(json.loads(self.ok("notes"))["status"], "none")
+        finally:
+            if waiting.poll() is None:
+                waiting.kill()
+                waiting.communicate()
+            self.ok("tab-close", "1")
+
+    def ask(self, *args: str) -> subprocess.Popen[str]:
+        waiting = self.live.spawn("ask", *args, "--timeout", "60s")
+
+        def stop():
+            waiting.kill()
+            waiting.communicate()
+
+        self.addCleanup(stop)
+        return waiting
+
+    def answered(self, waiting: subprocess.Popen[str]) -> dict:
+        output, error = waiting.communicate(timeout=20)
+        self.assertEqual(waiting.returncode, 0, error)
+        return json.loads(output)
+
+    def asked(self) -> bool:
+        return self.person("return !!await part(node => className(node) === 'choice')")
+
+    def test_a_question_stays_when_the_chat_is_folded_away(self):
+        self.person("await openBox(); await press('Escape')")
+        waiting = self.ask("Which seat?", "--choice", "Window")
+        self.eventually(self.asked, "missing choice")
+        self.assertIn("listening", self.look()["is"], "the chat does not say that the agent waits")
+        self.person("await openBox(); await wait(400); await press('Escape'); await wait(1500)")
+        self.assertTrue(self.asked(), "folding the chat away took the question with it")
+        self.tell("14A")
+        self.assertEqual(self.answered(waiting), {"status": "answer", "answer": "14A"})
+
+    def test_what_they_began_to_write_before_is_no_answer(self):
+        self.person("await openBox(); await write('ok')")
+        typing = self.live.home / f".local/state/pw-adapter/notes/{self.live.session}/typing"
+        os.utime(typing, (time.time() - 60,) * 2)  # they stopped halfway, a while ago
+        waiting = self.ask("Delete everything?", "--choice", "Yes")
+        self.eventually(self.asked, "missing choice")
+        self.person("await press('Enter')")
+        said = self.answered(waiting)
+        self.assertEqual((said["status"], said["notes"][0]["text"]), ("note", "ok"))
+        self.eventually(lambda: not self.asked(), "the question is still there")
+
+    def test_a_button_that_comes_up_under_a_press_was_not_meant(self):
+        choice = "node => className(node) === 'choice'"
+        waiting = self.ask("Send it?", "--choice", "Yes")
+        pressed = self.person(f"""for (let left = 2000; left--; await wait(5)) {{
+            if (!await part({choice})) continue;
+            const came = Date.now();
+            await click(...await middle({choice}));
+            return Date.now() - came;
+        }}""")
+        if pressed > 500:
+            self.skipTest("this machine is too slow to press in time")
+        time.sleep(1)
+        self.assertIsNone(waiting.poll(), "it took the press for an answer")
+        self.person(f"await click(...await middle({choice}))")
+        self.assertEqual(self.answered(waiting), {"status": "answer", "answer": "Yes"})
+
+    def test_ask_timeout_removes_buttons_and_restores_notes(self):
+        result = self.live.run("ask", "Continue?", "--choice", "Yes", "--timeout", "1s")
+        self.assertEqual((result.returncode, json.loads(result.stdout)), (124, {"status": "timeout"}))
+        self.eventually(lambda: "Continue?" not in str(self.look()["talk"]), "stale question")
+        self.tell("After timeout")
+        self.assertEqual(json.loads(self.ok("notes"))["notes"][0]["text"], "After timeout")
+
+    def test_ask_accepts_text_and_cancellation_restores_notes(self):
+        waiting = self.live.spawn("ask", "Which seat?", "--timeout", "40s")
+        self.eventually(lambda: "Which seat?" in str(self.look()["talk"]), "missing question")
+        self.tell("14A")
+        output, error = waiting.communicate(timeout=10)
+        self.assertEqual(waiting.returncode, 0, error)
+        self.assertEqual(json.loads(output), {"status": "answer", "answer": "14A"})
+        waiting = self.live.spawn("ask", "Continue?", "--choice", "Yes")
+        self.eventually(lambda: "Continue?" in str(self.look()["talk"]), "missing question")
+        waiting.kill()
+        waiting.communicate()
+        self.eventually(lambda: "Continue?" not in str(self.look()["talk"]), "stale question")
+        self.tell("New note")
+        self.assertEqual(json.loads(self.ok("notes"))["notes"][0]["text"], "New note")
 
     def test_a_note_comes_before_the_agents_next_step(self):
         self.tell("Not that one 👋 take the window seat")
