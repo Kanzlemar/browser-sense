@@ -4,11 +4,25 @@
 
 <p align="center">Give your agent ears. Stop telling it “done”.</p>
 
-<p align="center">
-  <a href="https://veer376.github.io/browser-sense/#film"><img src="website/media/short.gif" width="400" alt="Before: you sign up on a page, and then you tell your agent &quot;Done, I signed up&quot;. Now: you sign up, and your agent is already back at work."></a>
-  <a href="#how-the-buttons-work"><img src="website/media/card.gif" width="400" alt="Before: your agent writes a mail and asks in the chat, and you go back there to answer. Now: its own buttons appear next to the mail. You press Shorter, then Send it, and your agent sends the mail."></a>
-</p>
-<p align="center"><sub>Left: it hears you sign up (<a href="https://veer376.github.io/browser-sense/#film">watch the whole film</a>). Right: it asks you with its own buttons.</sub></p>
+<table align="left"><tr><td width="400">
+
+https://github.com/user-attachments/assets/b8dd9565-1ee1-4df8-97dc-49b90fd2f7e4
+
+<sub><b>It hears you sign up.</b> <a href="https://veer376.github.io/browser-sense/#film">Watch it on the website</a></sub>
+
+</td></tr></table>
+
+<table align="left"><tr><td width="400">
+
+https://github.com/user-attachments/assets/356b1be7-fa2c-4531-8a5d-96ef8671fc04
+
+<sub><b>It asks you with its own buttons.</b> <a href="https://veer376.github.io/browser-sense/#buttons">Watch it on the website</a></sub>
+
+</td></tr></table>
+
+<br clear="all">
+
+<p align="center"><sub>Both have sound: press play, then the speaker.</sub></p>
 
 browser-sense is a free, open-source browser skill for Claude Code, Codex and Antigravity, on Mac, Windows and Linux. You paste one prompt, and your agent gets a real Chrome it can use. When it needs you to sign in to a website, just sign in: the page changes, your agent notices, and it carries on. When it needs a decision, it puts its own buttons into the page, and you press one.
 
@@ -39,7 +53,7 @@ You need Google Chrome, Node.js 20 or newer and Python 3.9 or newer. If somethin
 ## Things to ask for
 
 - "Open the sign-up page. I sign up, and you carry on from there."
-- "Answer Maya's mail. Ask me with buttons before you send it."
+- "Answer Maya's email. Ask me with buttons before you send it."
 - "Watch this page and tell me when the build finishes."
 - "Listen to this chat. When I write there, do what I ask and answer in the chat."
 - "Go through the checkout on a phone-sized screen and tell me what looks wrong."
@@ -67,7 +81,7 @@ Some pages change only when you reload them. With `--reload 5m` that happens for
 
 ## How the buttons work
 
-Your agent has written a mail. Should it go out? It asks right next to the mail, with buttons it made for this moment:
+Your agent has written an email. Should it go out? It asks right next to the email, with buttons it made for this moment:
 
 ```bash
 pw card draft --at '#compose' --text "Your answer to Maya is ready." \
