@@ -1121,6 +1121,19 @@ def _unique_path(parent: Path, prefix: str, suffix: str) -> Path:
     return parent / f"{prefix}-{timestamp}-{uuid.uuid4().hex[:6]}{suffix}"
 
 
+@contextlib.contextmanager
+def _output_folder(folder: Path):
+    """Look into this folder and make it. If that fails, end with one line naming it and the reason."""
+    try:
+        yield
+    except OSError as exc:
+        blocked = setup.blocked_folder(exc)
+        if blocked:
+            raise PwError(blocked) from exc
+        reason = exc.strerror or str(exc)
+        raise PwError(f"Cannot use the output folder {folder}: {reason}") from exc
+
+
 def prepared_screenshot(
     args: list[str], session: str, env: dict[str, str]
 ) -> tuple[list[str], Path] | None:
@@ -1156,9 +1169,10 @@ def prepared_screenshot(
         path = path.resolve()
         if filename_index is not None:
             result[filename_index] = f"--filename={path}"
-    if path.exists():
-        raise PwError(f"Refusing to overwrite existing screenshot: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    with _output_folder(path.parent):
+        if path.exists():
+            raise PwError(f"Refusing to overwrite existing screenshot: {path}")
+        path.parent.mkdir(parents=True, exist_ok=True)
     return result, path
 
 
@@ -1461,11 +1475,12 @@ def observe(raw_args: list[str], session: str, env: dict[str, str]) -> int:
         else _unique_path(_output_root(session, env), "capture", "")
     )
     output = output.resolve()
-    if output.exists() and (not output.is_dir() or any(output.iterdir())):
-        raise PwError(f"Observation output must be a new or empty directory: {output}")
-    output.mkdir(parents=True, exist_ok=True)
     frames_dir = output / "frames"
-    frames_dir.mkdir()
+    with _output_folder(output):
+        if output.exists() and (not output.is_dir() or any(output.iterdir())):
+            raise PwError(f"Observation output must be a new or empty directory: {output}")
+        output.mkdir(parents=True, exist_ok=True)
+        frames_dir.mkdir()
 
     config: dict[str, object] = {
         "target": options.target,
