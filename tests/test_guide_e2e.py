@@ -90,7 +90,9 @@ class ChatE2E(unittest.TestCase):
         self.person(f"""const worlds = [];
             cdp.on('Runtime.executionContextCreated', ({{context}}) => worlds.push(context));
             await cdp.send('Runtime.enable');
-            const {{id}} = worlds.filter(world => world.name === 'browser-sense').pop();
+            // The frames of the chat and the card have a world with this name too.
+            const {{frameTree}} = await cdp.send('Page.getFrameTree');
+            const {{id}} = worlds.filter(({{name, auxData}}) => name === 'browser-sense' && auxData.frameId === frameTree.frame.id).pop();
             await cdp.send('Runtime.evaluate', {{expression: {json.dumps(code)}, contextId: id}});""")
 
     def paid(self) -> str:
