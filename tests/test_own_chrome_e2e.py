@@ -16,9 +16,9 @@ import unittest
 import urllib.request
 from pathlib import Path
 
-import support
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / 'tests')); import support
 from test_listen_e2e import E2E, LiveSession, last_json
-
 HERE = Path(__file__).resolve().parent
 CHROME = os.environ.get("PLAYWRIGHT_MCP_EXECUTABLE_PATH") or support.system.chrome(dict(os.environ))
 PERSON = (HERE / "person.js").read_text(encoding="utf-8")
@@ -32,7 +32,7 @@ class OwnChromeE2E(unittest.TestCase):
         profile = self.live.cwd / "profile"
         self.chrome = subprocess.Popen(
             [CHROME, "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={profile}",
-             "--no-first-run", "--no-default-browser-check", "--password-store=basic", "--use-mock-keychain", "about:blank"],
+             "--no-first-run", "--no-default-browser-check", "--password-store=basic", "--use-mock-keychain", "--open-in-background", "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(self.stop_chrome)
         port = profile / "DevToolsActivePort"

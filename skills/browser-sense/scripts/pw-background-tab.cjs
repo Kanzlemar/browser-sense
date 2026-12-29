@@ -1,9 +1,9 @@
-// Lets the agent work in a tab while the person looks at another one.
-//
-// Chrome puts a tab that nobody looks at to sleep. It draws no pictures of the page, so Playwright
-// waits in vain for an element to hold still. It holds every mouse move back for five seconds. And it
-// slows the page's timers down, for a busy page by minutes. In browsers that Playwright starts itself,
-// it tells Chrome to treat every page as looked at. In the person's own Chrome it does not.
+function instrument(args) {
+  if (args[0] === 'connect.html') {
+    args[0] = 'connect.html?background=true';
+  }
+  return args;
+}
 //
 // So this does, but only while the agent clicks or types. A page that counts as looked at for hours
 // would mark messages as read and keep its notifications to itself. The tab never comes to the front.
