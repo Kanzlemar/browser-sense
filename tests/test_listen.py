@@ -140,6 +140,79 @@ class ParserTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 2)
             self.assertIn("--stays requires --match", stderr.getvalue())
 
+    def test_reload_limits_and_incompatible_options(self):
+        options = listen.parser().parse_args(["start", "#order", "--reload", "5m"])
+        self.assertEqual(options.reload, 300.0)
+        self.assertIsNone(listen.parser().parse_args(["start"]).reload)
+        with tempfile.TemporaryDirectory() as directory:
+            fake = FakeBridge(Path(directory), [])
+            for args, expected in (
+                (["start", "#order", "--reload", "30s"], "at least 60s"),
+                (["start", "#order", "--reload", "5m", "--match", "ok", "--stays", "2m"], "--stays"),
+                (["start", "#order", "--reload", "5m", "--key", "data-id"], "--key"),
+                (["start", "#order", "--reload", "5m", "--on", "text"], "--on"),
+                (["start", "e12", "--reload", "5m"], "CSS selector"),
+            ):
+                stderr = io.StringIO()
+                with self.subTest(args=args), self.assertRaises(SystemExit) as ctx, contextlib.redirect_stderr(stderr):
+                    listen.main(args, fake.bridge)
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn(expected, stderr.getvalue())
+            # Reject a second listener when another active listener already exists
+            active_registry(Path(directory), "other")
+            code, _, error = run_main(["start", "#order", "--name", "order", "--reload", "5m"], fake.bridge)
+            self.assertEqual(code, 2)
+            self.assertIn("without other listeners, and there is other", error)
+
+    def test_a_long_text_is_cut_around_the_difference(self):
+        self.assertEqual(listen.excerpt("short", "other"), "short")
+        old, new = ("a" * 1000 + middle + "b" * 1000 for middle in ("one", "two"))
+        for text, other, word in ((new, old, "two"), (old, new, "one")):
+            part = listen.excerpt(text, other)
+            self.assertIn(word, part)
+            self.assertLessEqual(len(part), listen.MAX_TEXT)
+            self.assertTrue(part.startswith("…") and part.endswith("…"))
+        self.assertTrue(listen.excerpt("a" * 1000, "a" * 1000 + "gone").startswith("…"))
+        self.assertTrue(listen.excerpt("a" * 1000, None).endswith("…"))
+
+    def test_the_time_until_the_next_reload_counts_across_waits(self):
+        idle = {"status": "idle"}
+        loaded = {"status": "reloaded", "text": "pending", "before": "pending", "matches": True}
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(listen.time, "sleep"):
+            root = Path(directory)
+            for due_in, reloads in ((600, 0), (-1, 1)):
+                active_registry(root, "order")
+                registry = listen.load_registry(root, "test-session")
+                registry["order"].update(reload_ms=600_000, last_text="pending",
+                                         next_reload_at=int((time.time() + due_in) * 1000))
+                listen.save_registry(root, "test-session", registry)
+                fake = FakeBridge(root, [idle, *[loaded] * reloads], default=idle)
+                with self.subTest(due_in=due_in):
+                    self.assertEqual(run_main(["next", "order", "--timeout", "300ms"], fake.bridge)[0], listen.EXIT_TIMEOUT)
+                    self.assertEqual(sum("tab.reload(" in code for code in fake.codes), reloads)
+                    due = listen.load_registry(root, "test-session")["order"]["next_reload_at"] / 1000 - time.time()
+                    self.assertAlmostEqual(due, 600, delta=60)
+
+    def test_a_timeout_says_why_nothing_was_reloaded(self):
+        """Also when the time is over right after the first try, as on a slow computer."""
+        clock = [0.0]
+
+        def time_is_up_after_the_reload(calls: int) -> None:
+            clock[0] = 10.0 if calls > 1 else 1.0
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(listen.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(listen.time, "sleep"):
+            root = Path(directory)
+            active_registry(root, "order")
+            registry = listen.load_registry(root, "test-session")
+            registry["order"].update(reload_ms=60_000, last_text="pending", next_reload_at=0)
+            listen.save_registry(root, "test-session", registry)
+            fake = FakeBridge(root, [{"status": "idle"}, {"status": "held_up", "why": "somebody typed in the page"}],
+                              after_call=time_is_up_after_the_reload)
+            code, lines, error = run_main(["next", "order", "--timeout", "5s"], fake.bridge)
+        self.assertEqual((code, lines[-1].get("not_reloaded")), (listen.EXIT_TIMEOUT, "somebody typed in the page"))
+        self.assertIn("Not reloaded: somebody typed", error)
+
     def test_stays_needs_something_that_can_stay(self):
         with tempfile.TemporaryDirectory() as directory:
             fake = FakeBridge(Path(directory), [])
@@ -164,6 +237,7 @@ class GeneratedCodeTests(unittest.TestCase):
         self.assert_parses(listen.install_code({"name": "chat", "target": "#m", "on": ["added", "text"],
                                                 "key": "data-id", "newAt": "end", "maxKeys": 10}))
         self.assert_parses(listen.poll_code({"expect": [{"name": "inbox", "instance": "x"}]}))
+        self.assert_parses(listen.reload_code({"name": "order", "instance": "x", "target": "#order"}))
         self.assert_parses(listen.list_code())
         self.assert_parses(listen.stop_code(["inbox"]))
         self.assert_parses(listen.stop_code(None))

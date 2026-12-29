@@ -12,6 +12,7 @@ import argparse
 import datetime as dt
 import json
 import math
+import os
 import re
 import sys
 import time
@@ -51,9 +52,13 @@ RETRY_SECONDS = 1.0
 MAX_QUEUE = 200
 MAX_ITEMS = 50
 MAX_TEXT = 300
+MAX_PAGE = 200_000  # With --reload: how much of the text is compared.
+HELD_UP_SECONDS = 10.0
+QUIET_MS = 1000
 MAX_KEYS = 5000  # Item ids a --key listener remembers; the oldest are forgotten first.
 EXIT_EVENT = 0
 EXIT_ERROR = 1
+EXIT_USAGE = 2
 EXIT_LOST = 3
 EXIT_TIMEOUT = 124  # Same as coreutils `timeout`.
 ITEM_FIELDS = ("seq", "kind", "key", "text", "tag", "role", "label", "attr", "before", "after")
@@ -105,6 +110,18 @@ def _duration(value: str, *, allow_zero: bool = False) -> float:
 
 
 MAX_DEBOUNCE_SECONDS = 30.0
+MIN_RELOAD_SECONDS = 60.0
+
+
+def _min_reload_seconds() -> float:
+    raw = os.environ.get("PW_LISTEN_MIN_RELOAD_SECONDS")
+    if not raw:
+        return MIN_RELOAD_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return MIN_RELOAD_SECONDS
+    return value if math.isfinite(value) and value > 0 else MIN_RELOAD_SECONDS
 
 
 def _debounce(value: str) -> float:
@@ -175,6 +192,9 @@ def parser() -> argparse.ArgumentParser:
     start.add_argument("--stays", type=_duration, metavar="TIME",
                        help="with --match: wake only after the text stays matching for this long "
                             "without a break; a change that stops matching starts the count again")
+    start.add_argument("--reload", type=_duration, metavar="TIME",
+                       help="reload the page on this interval and wake when the target text changes "
+                            "(min 1m; cannot be combined with --stays, --key or --on)")
     start.add_argument("--attributes", type=_csv, metavar="NAMES",
                        help="with --on attr: only these attribute names")
     start.add_argument("--debounce", type=_debounce, default=0.5, metavar="TIME",
@@ -308,12 +328,15 @@ INSTALL_JS = r"""
       // When this page was touched, and the last things typed into it. Both stay in the page.
       state.hands = [];
       state.said = [];
+      state.touched = new Set();  // fields that somebody changed by hand, for --reload
+      state.typedAt = 0;
       const note = event => {
         const at = Date.now();
         if (at - (state.hands[state.hands.length - 1] || 0) > 20) state.hands.push(at);
         if (state.hands.length > 500) state.hands.shift();
         if (event.type !== 'input') return;
         const field = event.composedPath ? event.composedPath()[0] : event.target;
+        if (field && event.isTrusted) { state.touched.add(field); state.typedAt = at; }
         if (!field || ['password', 'file', 'checkbox', 'radio'].includes(field.type)) return;
         const text = typeof field.value === 'string' ? field.value : field.isContentEditable ? field.innerText : '';
         const typed = words(text);
@@ -328,7 +351,8 @@ INSTALL_JS = r"""
         'change', 'wheel', 'drop', 'hashchange', 'popstate']) window.addEventListener(type, note, { capture: true, passive: true });
     }
     const clip = value => value.length > cfg.maxText ? value.slice(0, cfg.maxText - 1) + '…' : value;
-    const textOf = (node, live) => clip(norm(live && typeof node.innerText === 'string' ? node.innerText : node.textContent));
+    const allOf = (node, live) => norm(live && typeof node.innerText === 'string' ? node.innerText : node.textContent);
+    const textOf = (node, live) => clip(allOf(node, live));
     const describe = el => {
       const out = { tag: el.tagName ? el.tagName.toLowerCase() : '#node' };
       const role = el.getAttribute && el.getAttribute('role');
@@ -397,7 +421,7 @@ INSTALL_JS = r"""
     }
     const reportAttr = name => on.has('attr') && (!cfg.attributes || cfg.attributes.includes(name));
     const listener = {
-      name: cfg.name, instance: cfg.instance, config: cfg, queue: [], seq: 0, dropped: 0,
+      name: cfg.name, instance: cfg.instance, config: cfg, queue: [], seq: cfg.seq || 0, dropped: 0,
       lastAt: 0, startedAt: Date.now(), target: describe(target), node: target,
       reattached: 0, detachedAt: 0, dead: false, observer: null, timer: null,
       nodes: new Map(), refresh: el => textOf(el, true)
@@ -420,6 +444,16 @@ INSTALL_JS = r"""
         const said = news.includes(item) && !own.has(item) && typed(item);
         return said && said.sentAt && item.at < said.sentAt + 10000 ? Object.assign({}, item, { others: true }) : item;
       });
+    };
+    // For --reload: all of the text, whether it matches, and why the page must not be loaded again now.
+    listener.read = () => allOf(listener.node, true).slice(0, cfg.maxPage);
+    listener.heldUp = () => {
+      const left = field => field.isConnected && (typeof field.value === 'string' ? field.value : field.innerText || '').trim();
+      if (Date.now() - state.typedAt < 10000 || [...state.touched].some(left)) return 'somebody typed in the page';
+      const leaving = document.createEvent('BeforeUnloadEvent');
+      leaving.initEvent('beforeunload', false, true);
+      window.dispatchEvent(leaving);
+      return leaving.defaultPrevented || leaving.returnValue ? 'the page asks before it lets anybody leave' : '';
     };
     const lastText = new WeakMap();
     let shadowRoots = new WeakSet();
@@ -740,7 +774,8 @@ INSTALL_JS = r"""
     state.listeners[cfg.name] = listener;
     return {
       replaced: Boolean(previous), target: listener.target, url: location.href,
-      follows: Boolean(selector) || !cfg.target, known: seen.size
+      follows: Boolean(selector) || !cfg.target, known: seen.size,
+      ...(cfg.reload ? { all: listener.read(), matches: !matcher || matcher(listener.read()) } : {})
     };
   } catch (error) {
     return { error: String(error && error.message || error) };
@@ -805,6 +840,25 @@ _SHARED_NODE_JS = r"""
 """.replace("__PROBE__", PROBE_JS.strip())
 
 
+# Many pages draw themselves only after they have loaded. With --reload, the text of the target counts
+# once it has stayed the same for a moment. Without a single target it is null.
+_SETTLED_JS = r"""
+  const settled = async tab => {
+    await tab.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
+    const target = tab.locator(cfg.target || 'body');
+    const read = () => target.evaluate(node => (node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim(), null, { timeout: 1000 });
+    const end = Date.now() + 10000;
+    let text = null, since = 0;
+    while (Date.now() < end && !(text && Date.now() - since >= cfg.quietMs)) {
+      const now = await target.count().then(count => count === 1 ? read() : null).catch(() => null);
+      if (now !== text) { text = now; since = Date.now(); }
+      await sleep(150);
+    }
+    return text;
+  };
+"""
+
+
 def _target_selector_js() -> str:
     return "/^(?:f\\d+)?e\\d+$/.test(cfg.target) ? `aria-ref=${cfg.target}` : cfg.target"
 
@@ -813,6 +867,8 @@ def install_code(config: dict[str, object]) -> str:
     encoded = json.dumps(config, separators=(",", ":"))
     return f"""async page => {{
   const cfg = {encoded};
+{_SHARED_NODE_JS}{_SETTLED_JS}
+  if (cfg.reload) await settled(page);
   let handle = null;
   if (cfg.target) {{
     const locator = page.locator({_target_selector_js()});
@@ -906,6 +962,73 @@ def poll_code(config: dict[str, object]) -> str:
     await sleep(cfg.pollMs);
   }}
 }}"""
+
+
+def reload_code(config: dict[str, object]) -> str:
+    """Load the page again, wait until it has settled, and listen to the new one."""
+    encoded = json.dumps(config, separators=(",", ":"))
+    return f"""async page => {{
+  const cfg = {encoded};
+{_SHARED_NODE_JS}{_SETTLED_JS}
+  const lost = reason => ({{ status: 'lost', lost: [{{ name: cfg.name, reason }}] }});
+  const {{ found, unsure }} = await probe([cfg.name], {{}});
+  const live = found.find(f => f.instance === cfg.instance);
+  let tab = live && live.page;
+  let before = null, fresh = false;
+  if (live) {{
+    const now = await tab.evaluate(name => {{
+      const listener = window.__pwListen.listeners[name];
+      return {{ heldUp: listener.heldUp(), before: listener.read() }};
+    }}, cfg.name).catch(() => null);
+    if (!now || now.heldUp) return {{ status: 'held_up', why: now ? now.heldUp : 'the page does not answer' }};
+    before = now.before;
+  }} else {{
+    // The last load failed, or somebody stopped it halfway, so the listener is gone. Is its page still there?
+    // Chrome also loads an error page again by itself.
+    tab = page.context().pages().find(p => p.__pwReload && p.__pwReload.id === cfg.instance
+      && [p.__pwReload.url, 'chrome-error://chromewebdata/'].includes(p.url()));
+    if (!tab) return unsure ? {{ status: 'held_up', why: 'the page is still loading' }} : lost('page_changed');
+    fresh = await tab.evaluate(ms => {{
+      const [load] = performance.getEntriesByType('navigation');
+      return location.protocol !== 'chrome-error:' && performance.now() < ms && !(load.responseStatus >= 500 || load.responseStatus === 429);
+    }}, cfg.reloadMs).catch(() => false);
+  }}
+  const failed = async why => {{
+    await tab.evaluate(() => window.stop()).catch(() => {{}});
+    return {{ status: 'failed', why, before }};
+  }};
+  if (!fresh) try {{
+    if (live) tab.__pwReload = {{ id: cfg.instance, url: tab.url() }};
+    // As in `pw reload`: never send a form a second time.
+    await tab.evaluate(() => {{ History.prototype.replaceState.call(history, history.state, ''); }});
+    const answer = await tab.reload({{ waitUntil: 'domcontentloaded', timeout: 20000 }});
+    if (answer && (answer.status() >= 500 || answer.status() === 429)) return failed('the website answered ' + answer.status());
+  }} catch (error) {{
+    return failed(String(error && error.message || error).split('\\n')[0]);
+  }}
+  if (await settled(tab) === null) return lost('target_removed');
+  try {{
+    const handle = cfg.target ? await tab.locator(cfg.target).elementHandle({{ timeout: 2000 }}) : null;
+    const result = await tab.evaluate({INSTALL_JS.strip()}, [handle, cfg]);
+    if (result.error) return lost('target_removed');
+    tab.__pwReload = null;
+    return {{ status: 'reloaded', before, text: result.all, matches: result.matches, url: tab.url(),
+      tab: page.context().pages().indexOf(tab) }};
+  }} catch (error) {{
+    return failed(String(error && error.message || error).split('\\n')[0]);
+  }}
+}}"""
+
+
+def excerpt(text: str, other: str | None) -> str:
+    """At most MAX_TEXT letters. In a long text, those around the first difference."""
+    if len(text) <= MAX_TEXT:
+        return text
+    same = 0 if other is None else next((at for at, (one, two) in enumerate(zip(text, other)) if one != two),
+                                        min(len(text), len(other)))
+    start = max(0, min(same - 40, len(text) - MAX_TEXT + 1))
+    part = text[start:start + MAX_TEXT - 2]
+    return ("…" if start else "") + part + ("…" if start + len(part) < len(text) else "")
 
 
 def list_code(cursors: dict[str, dict] | None = None) -> str:
@@ -1014,6 +1137,14 @@ def _start(options: argparse.Namespace, bridge: Bridge) -> int:
             raise ListenError("--key reports new items, so --on must include added.")
         # A list that recycles rows removes ones that still exist, so removals are not news.
         on = [kind for kind in on if kind != "removed"]
+    others = {name: entry for name, entry in load_registry(bridge.root, bridge.session).items()
+              if entry.get("state") == "active" and name != options.name
+              and (options.reload is not None or entry.get("reload_ms"))}
+    if others:
+        print(f"Error: --reload needs a browser without other listeners, and there is {', '.join(sorted(others))}. "
+              "Stop it with `pw listen stop <name>`, or use a second browser: `pw --session=<another-name> open <url>`.",
+              file=sys.stderr)
+        return EXIT_USAGE
     _require_open(bridge)
     config = {
         "name": options.name,
@@ -1033,6 +1164,8 @@ def _start(options: argparse.Namespace, bridge: Bridge) -> int:
     }
     if options.stays is not None:
         config["staysMs"] = int(options.stays * 1000)
+    if options.reload is not None:
+        config.update(reload=True, maxPage=MAX_PAGE, quietMs=max(QUIET_MS, int(options.debounce * 1000)))
     with bridge.lock():
         reply = _call(bridge, install_code(config))
         if reply.get("status") != "listening":
@@ -1055,6 +1188,12 @@ def _start(options: argparse.Namespace, bridge: Bridge) -> int:
         }
         if options.stays is not None:
             registry[options.name]["stays_ms"] = int(options.stays * 1000)
+        if options.reload is not None:
+            registry[options.name].update(
+                reload_ms=int(options.reload * 1000),
+                last_text=str(reply.get("all") or ""),
+                next_reload_at=int((time.time() + options.reload) * 1000),
+            )
         save_registry(bridge.root, bridge.session, registry)
     started: dict[str, object] = {
         "status": "listening",
@@ -1074,6 +1213,8 @@ def _start(options: argparse.Namespace, bridge: Bridge) -> int:
         started.update(key=options.key, new_at=options.new_at, known=int(reply.get("known") or 0))
     if options.stays is not None:
         started["stays_ms"] = int(options.stays * 1000)
+    if options.reload is not None:
+        started["reload_ms"] = int(options.reload * 1000)
     _emit(started)
     return EXIT_EVENT
 
@@ -1182,12 +1323,13 @@ def _next(options: argparse.Namespace, bridge: Bridge) -> int:
         return _wait(options, bridge)
 
 
-def _timed_out(name: str | None, started: float, skipped_self: int = 0) -> int:
+def _timed_out(name: str | None, started: float, skipped_self: int = 0, held_up: str | None = None) -> int:
     _emit({
         "status": "timeout",
         "listener": name,
         "waited_s": round(time.monotonic() - started, 1),
         "skipped_self": skipped_self,
+        **({"not_reloaded": held_up} if held_up else {}),
     })
     return EXIT_TIMEOUT
 
@@ -1211,17 +1353,84 @@ def _wait_for_note(options: argparse.Namespace, bridge: Bridge) -> int:
                 time.sleep(LOOK_SECONDS)
 
 
+def _reload(name: str, registry: dict[str, dict], bridge: Bridge) -> int | None:
+    """Load the page of a --reload listener again. An exit code if that is news, otherwise None."""
+    entry = registry[name]
+    now = time.time() * 1000
+    was_failed = bool(entry.get("load_failed"))
+    entry.update(load_failed=True)  # until it is done: whoever is stopped here can carry on
+    save_registry(bridge.root, bridge.session, registry)
+    reply = _call(bridge, reload_code({
+        "name": name,
+        "instance": entry.get("instance", ""),
+        "target": entry.get("target"),
+        "ref": False,
+        "on": entry.get("on"),
+        "match": entry.get("match"),
+        "attributes": None,
+        "debounceMs": int(entry.get("debounce_ms") or 0),
+        "maxQueue": MAX_QUEUE,
+        "maxText": MAX_TEXT,
+        "maxPage": MAX_PAGE,
+        "maxKeys": MAX_KEYS,
+        "shadow": True,
+        "reload": True,
+        "reloadMs": entry["reload_ms"],
+        "seq": int(entry.get("cursor") or 0),
+        "quietMs": max(QUIET_MS, int(entry.get("debounce_ms") or 0)),
+    }))
+    status = reply.get("status")
+    if status == "lost":
+        entry.update(state="lost", lost_reason=reply["lost"][0]["reason"])
+        save_registry(bridge.root, bridge.session, registry)
+        _emit(lost_event(reply["lost"]))
+        return EXIT_LOST
+    if status == "held_up":
+        entry.update(held_up=reply.get("why"), next_reload_at=int(now + HELD_UP_SECONDS * 1000), load_failed=was_failed)
+        save_registry(bridge.root, bridge.session, registry)
+        return None
+    # Without `last_text`, something was heard since. Then what was there right before is the measure.
+    before = entry.get("last_text") if entry.get("last_text") is not None else reply.get("before")
+    entry.update(next_reload_at=int(now + entry["reload_ms"]), load_failed=status == "failed",
+                 held_up=reply.get("why"), last_text=before)
+    news = False
+    if status == "reloaded":
+        text = str(reply.get("text") or "")
+        news = text != before and bool(reply.get("matches"))
+        if news:
+            entry["cursor"] = int(entry.get("cursor") or 0) + 1
+            _emit({
+                "status": "event",
+                "listener": name,
+                "kind": "reload",
+                "text": excerpt(text, before),
+                "before": None if before is None else excerpt(before, text),
+                "count": 1,
+                "seq": entry["cursor"],
+                "at": _iso(time.time() * 1000),
+                "url": reply.get("url"),
+                "tab": reply.get("tab"),
+                "pending": 0,
+                "dropped": 0,
+                "skipped_self": 0,
+            })
+        entry.update(last_text=text, dropped_seen=0)
+    save_registry(bridge.root, bridge.session, registry)  # after printing: a kill before this repeats it
+    return EXIT_EVENT if news else None
+
+
 def _wait(options: argparse.Namespace, bridge: Bridge) -> int:
     started = time.monotonic()
     deadline = None if options.timeout is None else started + options.timeout
     skipped_self = 0
     failures = 0
     rounds = 0
+    held_up = None
     while True:
         # Checked first so every path back to the top honours --timeout. "Nothing happened" is
         # only true after a look that worked, so a failed one is repeated first.
         if rounds and not failures and deadline is not None and time.monotonic() >= deadline:
-            return _timed_out(options.name, started, skipped_self)
+            return _timed_out(options.name, started, skipped_self, held_up)
         rounds += 1
         now = time.monotonic()
         round_seconds = ROUND_SECONDS if deadline is None else max(0.2, min(ROUND_SECONDS, deadline - now))
@@ -1237,17 +1446,24 @@ def _wait(options: argparse.Namespace, bridge: Bridge) -> int:
                     raise ListenError(f"Browser session {bridge.session!r} closed while waiting.")
                 _emit(lost_event([{"name": options.name, "reason": "stopped"}]))
                 return EXIT_LOST
-            try:
-                reply = _call(bridge, poll_code({
-                    "expect": expect,
-                    "roundMs": int(round_seconds * 1000),
-                    "pollMs": POLL_MS,
-                    "debounceCapMs": DEBOUNCE_CAP_MS,
-                    "targetGraceMs": TARGET_GRACE_MS,
-                    "maxItems": MAX_ITEMS,
-                }))
-            except ListenError as exc:
-                failure = exc
+            reloading = next((registry[item["name"]] for item in expect if registry[item["name"]].get("reload_ms")), None)
+            if reloading and reloading.get("load_failed"):  # there is no listener in the page until it loads again
+                if not bridge.is_open():
+                    raise ListenError(f"Browser session {bridge.session!r} closed while waiting.")
+                time.sleep(min(round_seconds, 1.0))
+                reply = {"status": "idle"}
+            else:
+                try:
+                    reply = _call(bridge, poll_code({
+                        "expect": expect,
+                        "roundMs": int(round_seconds * 1000),
+                        "pollMs": POLL_MS,
+                        "debounceCapMs": DEBOUNCE_CAP_MS,
+                        "targetGraceMs": TARGET_GRACE_MS,
+                        "maxItems": MAX_ITEMS,
+                    }))
+                except ListenError as exc:
+                    failure = exc
             if reply is not None and reply.get("status") == "lost":
                 lost = [item for item in reply.get("lost", [])
                         if isinstance(item, dict) and item.get("name") in registry]
@@ -1270,12 +1486,26 @@ def _wait(options: argparse.Namespace, bridge: Bridge) -> int:
                 # Recorded only after printing: a kill before this line repeats the
                 # batch on the next call instead of losing it.
                 entry.update(cursor=new_cursor)
+                if entry.get("reload_ms"):
+                    entry["last_text"] = None  # the page changed by itself, so the next load is compared with that
                 if kept:
                     entry.update(dropped_seen=dropped_total)
                 save_registry(bridge.root, bridge.session, registry)
                 if kept:
                     return EXIT_EVENT
                 continue
+            if failure is None and reloading and time.time() * 1000 >= int(reloading.get("next_reload_at") or 0):
+                try:
+                    done = _reload(expect[0]["name"], registry, bridge)
+                except ListenError as exc:
+                    failure = exc
+                else:
+                    if done is not None:
+                        return done
+            if reloading and reloading.get("held_up") != held_up:
+                held_up = reloading.get("held_up")
+                if held_up:
+                    print(f"Not reloaded: {held_up}. Trying again.", file=sys.stderr, flush=True)
         if failure is not None:
             # One failed round during a long wait is survivable; a closed browser is not.
             if not bridge.is_open():
@@ -1302,10 +1532,10 @@ def _list(bridge: Bridge) -> int:
         for name, entry in sorted(registry.items()):
             item = live.get(name)
             if entry.get("state") == "active" and not reply.get("unsure"):
-                if item is None:
+                if item is None and not entry.get("load_failed"):
                     entry.update(state="lost", lost_reason="page_changed")
                     changed = True
-                elif item.get("health") == "lost" and not item.get("pending"):  # What it heard is read first.
+                elif item is not None and item.get("health") == "lost" and not item.get("pending"):  # What it heard is read first.
                     entry.update(state="lost", lost_reason="target_removed")
                     changed = True
             row = {
@@ -1321,6 +1551,10 @@ def _list(bridge: Bridge) -> int:
                 row.update(key=entry["key"], new_at=entry.get("new_at"))
             if entry.get("stays_ms") is not None:
                 row["stays_ms"] = entry["stays_ms"]
+            if entry.get("reload_ms"):
+                row["reload_ms"] = entry["reload_ms"]
+                if entry.get("held_up"):
+                    row["not_reloaded"] = entry["held_up"]
             if entry.get("lost_reason"):
                 row["lost_reason"] = entry["lost_reason"]
             if item is not None:
@@ -1386,9 +1620,23 @@ def _stop(options: argparse.Namespace, bridge: Bridge) -> int:
 
 def main(args: list[str], bridge: Bridge) -> int:
     cli = parser()
-    options = cli.parse_args([arg for arg in args if arg != "--json"])
-    if options.action == "start" and options.stays is not None and not options.match:
-        cli.error("--stays requires --match")
+    raw_args = [arg for arg in args if arg != "--json"]
+    options = cli.parse_args(raw_args)
+    if options.action == "start":
+        if options.stays is not None and not options.match:
+            cli.error("--stays requires --match")
+        if options.reload is not None:
+            min_reload = _min_reload_seconds()
+            if options.reload < min_reload:
+                cli.error(f"--reload must be at least {min_reload:g}s")
+            if options.stays is not None:
+                cli.error("--reload cannot be used with --stays")
+            if options.key:
+                cli.error("--reload cannot be used with --key")
+            if options.target and REF_RE.fullmatch(options.target):
+                cli.error("--reload needs a CSS selector, because a reload makes refs such as e12 useless")
+            if any(arg == "--on" or arg.startswith("--on=") for arg in raw_args):
+                cli.error("--reload cannot be used with --on")
     try:
         if options.action == "start":
             return _start(options, bridge)
